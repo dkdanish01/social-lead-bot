@@ -1,10 +1,20 @@
+import { sendHotLeadAlert } from "@/lib/alerts";
+import {
+  ensureMultiClientReady,
+  resolveClientByFacebookPage,
+  resolveClientByIgAccount,
+  type ClientLean,
+} from "@/lib/clients";
 import { connectToDatabase } from "@/lib/mongodb";
 import {
+  sendFacebookCommentReply,
+  sendFacebookPrivateReply,
   sendInstagramPrivateReply,
   sendInstagramPublicCommentReply,
 } from "@/lib/meta-api";
 import { buildWhatsAppLink } from "@/lib/whatsapp";
 import AutomationRule from "@/models/AutomationRule";
+import Client from "@/models/Client";
 import Lead from "@/models/Lead";
 import WebhookEvent from "@/models/WebhookEvent";
 
@@ -17,6 +27,9 @@ export type EventOutcomeStatus =
 
 export interface ProcessedCommentResult {
   commentId: string | null;
+  channel?: "instagram" | "facebook";
+  clientId?: string;
+  clientName?: string;
   status: EventOutcomeStatus;
   reason?: string;
   matchedKeyword?: string;
@@ -39,6 +52,7 @@ export interface WebhookProcessResult {
 }
 
 interface ParsedCommentEvent {
+  channel: "instagram" | "facebook";
   entryId?: string;
   commentId?: string;
   text?: string;
@@ -86,28 +100,33 @@ function isDuplicateKeyError(error: unknown): boolean {
   if (!isRecord(error)) {
     return false;
   }
-  return error.code === 11000;
+  if (error.code === 11000) {
+    return true;
+  }
+  return isRecord(error.cause) && error.cause.code === 11000;
 }
 
-function buildCompactSummary(event: ParsedCommentEvent, note: string): string {
+function buildCompactSummary(
+  event: ParsedCommentEvent,
+  clientName: string,
+  note: string
+): string {
   const snippet = (event.text ?? "").replace(/\s+/g, " ").slice(0, SUMMARY_TEXT_LIMIT);
   const actor = event.username ? `@${event.username}` : event.fromId ?? "unknown";
-  return `${note} | from=${actor} | text="${snippet}"`;
+  return `[${clientName}] ${note} | from=${actor} | text="${snippet}"`;
 }
 
 /**
- * Defensively parses Instagram `entry[].changes[]` entries where `field === "comments"`.
+ * Defensively parses Instagram (`object: "instagram"`, `field: "comments"`)
+ * and Facebook Page (`object: "page"`, `field: "feed"`, `item: "comment"`, `verb: "add"`).
  */
-export function parseInstagramCommentEvents(payload: unknown): ParsedCommentEvent[] {
-  if (!isRecord(payload)) {
+export function parseMetaCommentEvents(payload: unknown): ParsedCommentEvent[] {
+  if (!isRecord(payload) || !Array.isArray(payload.entry)) {
     return [];
   }
 
-  if (typeof payload.object === "string" && payload.object !== "instagram") {
-    return [];
-  }
-
-  if (!Array.isArray(payload.entry)) {
+  const objType = typeof payload.object === "string" ? payload.object : "instagram";
+  if (objType !== "instagram" && objType !== "page") {
     return [];
   }
 
@@ -121,24 +140,49 @@ export function parseInstagramCommentEvents(payload: unknown): ParsedCommentEven
     const entryId = readNonEmptyString(rawEntry.id);
 
     for (const rawChange of rawEntry.changes) {
-      if (!isRecord(rawChange) || rawChange.field !== "comments") {
-        continue;
+      if (!isRecord(rawChange)) continue;
+
+      if (objType === "instagram" && rawChange.field === "comments") {
+        const value = isRecord(rawChange.value) ? rawChange.value : undefined;
+        const from = value && isRecord(value.from) ? value.from : undefined;
+
+        events.push({
+          channel: "instagram",
+          entryId,
+          commentId: value ? readNonEmptyString(value.id) : undefined,
+          text: value ? readNonEmptyString(value.text) : undefined,
+          fromId: from ? readNonEmptyString(from.id) : undefined,
+          username: from ? readNonEmptyString(from.username) : undefined,
+        });
       }
 
-      const value = isRecord(rawChange.value) ? rawChange.value : undefined;
-      const from = value && isRecord(value.from) ? value.from : undefined;
+      if (objType === "page" && rawChange.field === "feed") {
+        const value = isRecord(rawChange.value) ? rawChange.value : undefined;
+        if (!value || value.item !== "comment" || value.verb !== "add") {
+          continue;
+        }
+        const from = isRecord(value.from) ? value.from : undefined;
 
-      events.push({
-        entryId,
-        commentId: value ? readNonEmptyString(value.id) : undefined,
-        text: value ? readNonEmptyString(value.text) : undefined,
-        fromId: from ? readNonEmptyString(from.id) : undefined,
-        username: from ? readNonEmptyString(from.username) : undefined,
-      });
+        events.push({
+          channel: "facebook",
+          entryId,
+          commentId: readNonEmptyString(value.comment_id),
+          text: readNonEmptyString(value.message),
+          fromId: from ? readNonEmptyString(from.id) : undefined,
+          username: from ? readNonEmptyString(from.name) : undefined,
+        });
+      }
     }
   }
 
   return events;
+}
+
+/**
+ * Backwards-compatible export for Instagram-only callers.
+ */
+export function parseInstagramCommentEvents(payload: unknown): ParsedCommentEvent[] {
+  return parseMetaCommentEvents(payload).filter((e) => e.channel === "instagram");
 }
 
 function summarizeResults(results: ProcessedCommentResult[]): WebhookProcessSummary {
@@ -164,12 +208,20 @@ function summarizeResults(results: ProcessedCommentResult[]): WebhookProcessSumm
 
 async function processSingleComment(
   event: ParsedCommentEvent,
-  igAccountId: string | undefined,
-  activeRules: ActiveRuleLean[]
+  client: ClientLean,
+  envIgAccountId: string | undefined
 ): Promise<ProcessedCommentResult> {
+  const clientIdStr = String(client._id);
+  const isFacebook = event.channel === "facebook";
+  const leadSource = isFacebook ? "facebook_comment" : "instagram_comment";
+  const eventType = isFacebook ? "facebook_comment" : "instagram_comment";
+
   if (!event.commentId || !event.text) {
     return {
       commentId: event.commentId ?? null,
+      channel: event.channel,
+      clientId: clientIdStr,
+      clientName: client.name,
       status: "ignored",
       reason: "missing_comment_id_or_text",
     };
@@ -178,9 +230,21 @@ async function processSingleComment(
   const commentId = event.commentId;
   const commentText = event.text;
 
-  if (igAccountId && event.fromId === igAccountId) {
+  // Guard against self-comments on both Instagram and Facebook Pages.
+  const selfAccountId = isFacebook
+    ? client.facebookPageId?.trim() || event.entryId
+    : client.igAccountId?.trim() || envIgAccountId;
+
+  if (
+    event.fromId &&
+    (event.fromId === selfAccountId ||
+      (!isFacebook && envIgAccountId && event.fromId === envIgAccountId))
+  ) {
     return {
       commentId,
+      channel: event.channel,
+      clientId: clientIdStr,
+      clientName: client.name,
       status: "ignored",
       reason: "self_comment",
     };
@@ -188,15 +252,20 @@ async function processSingleComment(
 
   try {
     await WebhookEvent.create({
+      clientId: client._id,
+      channel: event.channel,
       eventId: commentId,
-      eventType: "instagram_comment",
+      eventType,
       status: "processing",
-      rawSummary: buildCompactSummary(event, "received"),
+      rawSummary: buildCompactSummary(event, client.name, "received"),
     });
   } catch (error) {
     if (isDuplicateKeyError(error)) {
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "duplicate",
         reason: "duplicate_event",
       };
@@ -209,12 +278,17 @@ async function processSingleComment(
     if (STOP_KEYWORD_REGEX.test(commentText)) {
       if (event.fromId) {
         await Lead.findOneAndUpdate(
-          { igUserId: event.fromId },
+          { clientId: client._id, igUserId: event.fromId },
           {
             $set: {
-              ...(event.username ? { username: event.username } : {}),
+              clientId: client._id,
+              ...(event.username
+                ? isFacebook
+                  ? { fullName: event.username }
+                  : { username: event.username }
+                : {}),
               lastCommentText: commentText,
-              source: "instagram_comment",
+              source: leadSource,
               status: "opted_out",
             },
             $unset: { errorMessage: "" },
@@ -228,13 +302,16 @@ async function processSingleComment(
         {
           $set: {
             status: "processed",
-            rawSummary: buildCompactSummary(event, "opted_out"),
+            rawSummary: buildCompactSummary(event, client.name, "opted_out"),
           },
         }
       );
 
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "opted_out",
         reason: "stop_keyword_received",
       };
@@ -246,13 +323,16 @@ async function processSingleComment(
         {
           $set: {
             status: "ignored",
-            rawSummary: buildCompactSummary(event, "missing_sender_id"),
+            rawSummary: buildCompactSummary(event, client.name, "missing_sender_id"),
           },
         }
       );
 
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "ignored",
         reason: "missing_sender_id",
       };
@@ -260,20 +340,17 @@ async function processSingleComment(
 
     const fromId = event.fromId;
 
-    // Respect prior opt-out before matching promotional rules.
-    const existingLead = await Lead.findOne({ igUserId: fromId })
+    const existingLead = await Lead.findOne({
+      clientId: client._id,
+      igUserId: fromId,
+    })
       .select("status")
       .lean<{ status: string } | null>();
 
     if (existingLead?.status === "opted_out") {
       await Lead.updateOne(
-        { igUserId: fromId },
-        {
-          $set: {
-            ...(event.username ? { username: event.username } : {}),
-            lastCommentText: commentText,
-          },
-        }
+        { clientId: client._id, igUserId: fromId },
+        { $set: { lastCommentText: commentText } }
       );
 
       await WebhookEvent.updateOne(
@@ -281,17 +358,29 @@ async function processSingleComment(
         {
           $set: {
             status: "ignored",
-            rawSummary: buildCompactSummary(event, "lead_opted_out"),
+            rawSummary: buildCompactSummary(event, client.name, "lead_opted_out"),
           },
         }
       );
 
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "ignored",
         reason: "lead_opted_out",
       };
     }
+
+    const activeRules = await AutomationRule.find({
+      clientId: client._id,
+      isActive: true,
+    })
+      .select("keyword replyMessage publicReplyText whatsappNumber whatsappPrefillText")
+      .lean<ActiveRuleLean[]>();
+
+    activeRules.sort((a, b) => b.keyword.length - a.keyword.length);
 
     const matchedRule = activeRules.find((rule) =>
       matchesWholeWordKeyword(commentText, rule.keyword)
@@ -303,13 +392,16 @@ async function processSingleComment(
         {
           $set: {
             status: "ignored",
-            rawSummary: buildCompactSummary(event, "no_keyword_match"),
+            rawSummary: buildCompactSummary(event, client.name, "no_keyword_match"),
           },
         }
       );
 
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "ignored",
         reason: "no_keyword_match",
       };
@@ -322,13 +414,18 @@ async function processSingleComment(
     const dmMessage = `${matchedRule.replyMessage.trim()}\n\n${whatsappLink}`;
 
     await Lead.findOneAndUpdate(
-      { igUserId: fromId },
+      { clientId: client._id, igUserId: fromId },
       {
         $set: {
-          ...(event.username ? { username: event.username } : {}),
+          clientId: client._id,
+          ...(event.username
+            ? isFacebook
+              ? { fullName: event.username }
+              : { username: event.username }
+            : {}),
           lastCommentText: commentText,
           matchedKeyword: matchedRule.keyword,
-          source: "instagram_comment",
+          source: leadSource,
           status: "new",
           whatsappLink,
         },
@@ -337,18 +434,23 @@ async function processSingleComment(
       { upsert: true }
     );
 
-    const targetAccountId = igAccountId || event.entryId;
-    const dmResult = await sendInstagramPrivateReply({
-      commentId,
-      message: dmMessage,
-      igAccountId: targetAccountId,
-    });
+    const dmResult = isFacebook
+      ? await sendFacebookPrivateReply({
+          pageId: client.facebookPageId || event.entryId,
+          commentId,
+          message: dmMessage,
+        })
+      : await sendInstagramPrivateReply({
+          commentId,
+          message: dmMessage,
+          igAccountId: client.igAccountId?.trim() || event.entryId || envIgAccountId,
+        });
 
     if (!dmResult.ok) {
-      const errorMessage = dmResult.error ?? "Failed to send Instagram Private Reply";
+      const errorMessage = dmResult.error ?? "Failed to send private reply";
 
       await Lead.updateOne(
-        { igUserId: fromId },
+        { clientId: client._id, igUserId: fromId },
         { $set: { status: "failed", errorMessage } }
       );
 
@@ -359,6 +461,7 @@ async function processSingleComment(
             status: "failed",
             rawSummary: buildCompactSummary(
               event,
+              client.name,
               `dm_failed(${matchedRule.keyword})`
             ),
             errorMessage,
@@ -368,6 +471,9 @@ async function processSingleComment(
 
       return {
         commentId,
+        channel: event.channel,
+        clientId: clientIdStr,
+        clientName: client.name,
         status: "failed",
         matchedKeyword: matchedRule.keyword,
         dryRun: dmResult.dryRun,
@@ -378,10 +484,9 @@ async function processSingleComment(
     let publicReplyWarning: string | undefined;
     const publicReplyText = matchedRule.publicReplyText?.trim();
     if (publicReplyText) {
-      const publicResult = await sendInstagramPublicCommentReply({
-        commentId,
-        message: publicReplyText,
-      });
+      const publicResult = isFacebook
+        ? await sendFacebookCommentReply({ commentId, message: publicReplyText })
+        : await sendInstagramPublicCommentReply({ commentId, message: publicReplyText });
 
       if (!publicResult.ok) {
         publicReplyWarning = `Public comment reply failed: ${
@@ -391,7 +496,7 @@ async function processSingleComment(
     }
 
     await Lead.updateOne(
-      { igUserId: fromId },
+      { clientId: client._id, igUserId: fromId },
       {
         $set: {
           status: "replied",
@@ -410,6 +515,7 @@ async function processSingleComment(
           status: "processed",
           rawSummary: buildCompactSummary(
             event,
+            client.name,
             dmResult.dryRun
               ? `replied_dry_run(${matchedRule.keyword})`
               : `replied(${matchedRule.keyword})`
@@ -419,8 +525,26 @@ async function processSingleComment(
       }
     );
 
+    await sendHotLeadAlert({
+      commentId,
+      igUserId: fromId,
+      username: event.username,
+      clientName: client.name,
+      source: isFacebook ? "Facebook Comment" : "Instagram Comment",
+      matchedKeyword: matchedRule.keyword,
+      commentText,
+      whatsappLink,
+      telegramChatIdOverride: client.alertTelegramChatId,
+    }).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : "Alert dispatch error";
+      console.error("[Alert] Non-fatal dispatch error:", message);
+    });
+
     return {
       commentId,
+      channel: event.channel,
+      clientId: clientIdStr,
+      clientName: client.name,
       status: "processed",
       matchedKeyword: matchedRule.keyword,
       dryRun: dmResult.dryRun,
@@ -435,7 +559,7 @@ async function processSingleComment(
       {
         $set: {
           status: "failed",
-          rawSummary: buildCompactSummary(event, "exception"),
+          rawSummary: buildCompactSummary(event, client.name, "exception"),
           errorMessage,
         },
       }
@@ -443,19 +567,27 @@ async function processSingleComment(
 
     return {
       commentId,
+      channel: event.channel,
+      clientId: clientIdStr,
+      clientName: client.name,
       status: "failed",
       error: errorMessage,
     };
   }
 }
 
+export interface ProcessWebhookOptions {
+  overrideClientId?: string;
+}
+
 /**
- * Main entry point for incoming Meta Instagram webhook payloads.
+ * Main entry point for incoming Meta Instagram & Facebook Page webhook payloads.
  */
 export async function processMetaWebhook(
-  payload: unknown
+  payload: unknown,
+  options?: ProcessWebhookOptions
 ): Promise<WebhookProcessResult> {
-  const commentEvents = parseInstagramCommentEvents(payload);
+  const commentEvents = parseMetaCommentEvents(payload);
 
   if (commentEvents.length === 0) {
     return {
@@ -466,17 +598,23 @@ export async function processMetaWebhook(
 
   await connectToDatabase();
 
-  const igAccountId = process.env.IG_ACCOUNT_ID?.trim() || undefined;
-  const activeRules = await AutomationRule.find({ isActive: true })
-    .select("keyword replyMessage publicReplyText whatsappNumber whatsappPrefillText")
-    .lean<ActiveRuleLean[]>();
+  let forcedClient: ClientLean | null = null;
+  if (options?.overrideClientId) {
+    await ensureMultiClientReady();
+    forcedClient = await Client.findById(options.overrideClientId).lean<ClientLean | null>();
+  }
 
-  // Match longer (more specific) keywords before shorter ones.
-  activeRules.sort((a, b) => b.keyword.length - a.keyword.length);
-
+  const envIgAccountId = process.env.IG_ACCOUNT_ID?.trim() || undefined;
   const results: ProcessedCommentResult[] = [];
+
   for (const event of commentEvents) {
-    const outcome = await processSingleComment(event, igAccountId, activeRules);
+    const client =
+      forcedClient ??
+      (event.channel === "facebook"
+        ? await resolveClientByFacebookPage(event.entryId)
+        : await resolveClientByIgAccount(event.entryId));
+
+    const outcome = await processSingleComment(event, client, envIgAccountId);
     results.push(outcome);
   }
 

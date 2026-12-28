@@ -1,6 +1,7 @@
 import path from "path";
 import dotenv from "dotenv";
 import mongoose from "mongoose";
+import { ensureMultiClientReady } from "../src/lib/clients";
 import { connectToDatabase } from "../src/lib/mongodb";
 import AutomationRule from "../src/models/AutomationRule";
 
@@ -41,17 +42,20 @@ const SAMPLE_RULES: SeedRule[] = [
 
 async function seedRules(): Promise<void> {
   await connectToDatabase();
+  const defaultClient = await ensureMultiClientReady();
 
   for (const rule of SAMPLE_RULES) {
     await AutomationRule.findOneAndUpdate(
-      { keyword: rule.keyword },
-      { $set: rule },
+      { clientId: defaultClient._id, keyword: rule.keyword },
+      { $set: { ...rule, clientId: defaultClient._id } },
       { upsert: true }
     );
-    console.info(`[Seed] Upserted rule: ${rule.keyword}`);
+    console.info(`[Seed] Upserted rule "${rule.keyword}" for client "${defaultClient.name}"`);
   }
 
-  console.info(`[Seed] Done. Seeded ${SAMPLE_RULES.length} automation rules.`);
+  console.info(
+    `[Seed] Done. Seeded ${SAMPLE_RULES.length} rules on client "${defaultClient.name}".`
+  );
 }
 
 seedRules()

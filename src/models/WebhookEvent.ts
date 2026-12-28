@@ -1,8 +1,11 @@
-import mongoose, { Schema, type Model, type Document } from "mongoose";
+import mongoose, { Schema, type Model, type Document, type Types } from "mongoose";
 
 export type WebhookEventStatus = "processing" | "processed" | "ignored" | "failed";
+export type WebhookChannel = "instagram" | "website" | "facebook" | "linkedin" | "whatsapp";
 
 export interface IWebhookEvent extends Document {
+  clientId?: Types.ObjectId;
+  channel: WebhookChannel;
   eventId: string;
   eventType: string;
   status: WebhookEventStatus;
@@ -14,6 +17,17 @@ export interface IWebhookEvent extends Document {
 
 const WebhookEventSchema = new Schema<IWebhookEvent>(
   {
+    clientId: {
+      type: Schema.Types.ObjectId,
+      ref: "Client",
+      index: true,
+    },
+    channel: {
+      type: String,
+      enum: ["instagram", "website", "facebook", "linkedin", "whatsapp"],
+      default: "instagram",
+      required: true,
+    },
     eventId: {
       type: String,
       required: true,

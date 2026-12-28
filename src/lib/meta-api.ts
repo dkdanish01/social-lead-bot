@@ -186,3 +186,37 @@ export async function sendInstagramPublicCommentReply(
 
   return postToMetaGraph(path, payload, "Instagram Public Comment Reply");
 }
+
+/**
+ * Sends a Facebook Page comment reply (works on `graph.facebook.com`).
+ */
+export async function sendFacebookCommentReply(
+  input: PublicCommentReplyInput
+): Promise<MetaApiResult> {
+  const path = `${encodeURIComponent(input.commentId)}/comments`;
+  const payload: Record<string, unknown> = {
+    message: input.message,
+  };
+
+  return postToMetaGraph(path, payload, "Facebook Page Comment Reply");
+}
+
+/**
+ * Sends a Facebook Page private reply (Comment-to-Messenger) for a Page comment_id.
+ */
+export async function sendFacebookPrivateReply(
+  input: { pageId?: string; commentId: string; message: string }
+): Promise<MetaApiResult> {
+  const targetPageId = input.pageId?.trim() || "me";
+  const path = `${encodeURIComponent(targetPageId)}/messages`;
+  const payload: Record<string, unknown> = {
+    recipient: {
+      comment_id: input.commentId,
+    },
+    message: {
+      text: input.message,
+    },
+  };
+
+  return postToMetaGraph(path, payload, "Facebook Page Private Reply");
+}

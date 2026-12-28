@@ -1,6 +1,7 @@
-import mongoose, { Schema, type Model, type Document } from "mongoose";
+import mongoose, { Schema, type Model, type Document, type Types } from "mongoose";
 
 export interface IAutomationRule extends Document {
+  clientId?: Types.ObjectId;
   keyword: string;
   replyMessage: string;
   publicReplyText?: string;
@@ -13,10 +14,14 @@ export interface IAutomationRule extends Document {
 
 const AutomationRuleSchema = new Schema<IAutomationRule>(
   {
+    clientId: {
+      type: Schema.Types.ObjectId,
+      ref: "Client",
+      index: true,
+    },
     keyword: {
       type: String,
       required: true,
-      unique: true,
       trim: true,
       uppercase: true,
     },
@@ -45,6 +50,15 @@ const AutomationRuleSchema = new Schema<IAutomationRule>(
   },
   {
     timestamps: true,
+  }
+);
+
+// Each client can independently define its own PRICE / INFO / DEMO rules.
+AutomationRuleSchema.index(
+  { clientId: 1, keyword: 1 },
+  {
+    unique: true,
+    name: "clientId_1_keyword_1",
   }
 );
 

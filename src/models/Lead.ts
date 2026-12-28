@@ -1,11 +1,23 @@
-import mongoose, { Schema, type Model, type Document } from "mongoose";
+import mongoose, { Schema, type Model, type Document, type Types } from "mongoose";
 
-export type LeadSource = "instagram_comment";
+export type LeadSource =
+  | "instagram_comment"
+  | "website_form"
+  | "facebook_comment"
+  | "linkedin"
+  | "whatsapp"
+  | "manual";
+
 export type LeadStatus = "new" | "replied" | "opted_out" | "failed";
 
 export interface ILead extends Document {
-  igUserId: string;
+  clientId?: Types.ObjectId;
+  igUserId?: string;
   username?: string;
+  fullName?: string;
+  phone?: string;
+  email?: string;
+  pageUrl?: string;
   lastCommentText: string;
   matchedKeyword?: string;
   source: LeadSource;
@@ -19,14 +31,33 @@ export interface ILead extends Document {
 
 const LeadSchema = new Schema<ILead>(
   {
+    clientId: {
+      type: Schema.Types.ObjectId,
+      ref: "Client",
+      index: true,
+    },
     igUserId: {
       type: String,
-      required: true,
-      unique: true,
-      index: true,
       trim: true,
     },
     username: {
+      type: String,
+      trim: true,
+    },
+    fullName: {
+      type: String,
+      trim: true,
+    },
+    phone: {
+      type: String,
+      trim: true,
+    },
+    email: {
+      type: String,
+      trim: true,
+      lowercase: true,
+    },
+    pageUrl: {
       type: String,
       trim: true,
     },
@@ -41,7 +72,14 @@ const LeadSchema = new Schema<ILead>(
     },
     source: {
       type: String,
-      enum: ["instagram_comment"],
+      enum: [
+        "instagram_comment",
+        "website_form",
+        "facebook_comment",
+        "linkedin",
+        "whatsapp",
+        "manual",
+      ],
       default: "instagram_comment",
       required: true,
     },
@@ -64,6 +102,16 @@ const LeadSchema = new Schema<ILead>(
   },
   {
     timestamps: true,
+  }
+);
+
+// Unique per (clientId, igUserId) only for Instagram leads that carry an igUserId.
+LeadSchema.index(
+  { clientId: 1, igUserId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { igUserId: { $type: "string" } },
+    name: "clientId_1_igUserId_1",
   }
 );
 
